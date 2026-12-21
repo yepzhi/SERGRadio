@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { radio } from './audio/RadioEngine';
 import { Play, Pause, User, RefreshCw, WifiOff, Info, Activity, Speaker, X } from 'lucide-react';
 import AdSpace from './components/AdSpace';
+import LiveExtras from './components/LiveExtras';
 import './App.css';
 
 const CountdownTimer = ({ startedAt, duration }) => {
@@ -608,6 +609,15 @@ function App() {
             <p className="text-gray-600 text-[10px] tracking-wider font-medium">
               Non-Stop Music, No Ads.
             </p>
+
+            <LiveExtras
+              track={track}
+              isPlaying={isPlaying}
+              accent="blue"
+              stationName="SERGRadio"
+              stationUrl="https://yepzhi.com/SERGRadio/"
+              onAutoSleep={() => setIsPlaying(false)}
+            />
           </div>
 
         </div>

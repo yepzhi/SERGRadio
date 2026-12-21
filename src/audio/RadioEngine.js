@@ -43,6 +43,8 @@ export const radio = new class RadioEngine {
         this._metaInterval = null;
         this._statsInterval = null;
         this._stallTimer = null;
+        this._crossfading = false;
+        this._crossfadeTimer = null;
         this.sessionTotalBytes = 0;
     }
 
@@ -123,8 +125,13 @@ export const radio = new class RadioEngine {
         });
         audio.addEventListener('timeupdate', () => {
             if (!this.shouldBePlaying || !this.nextTrack) return;
-            if (Number.isFinite(audio.duration) && audio.duration - audio.currentTime <= 15) {
+            if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+            const remaining = audio.duration - audio.currentTime;
+            if (remaining <= 15) {
                 this._prefetchNext(this.nextTrack.file);
+            }
+            if (remaining <= 2.6 && remaining > 0.2 && !this._crossfading) {
+                this._triggerCrossfade();
             }
         });
         audio.addEventListener('pause', () => {
@@ -159,9 +166,127 @@ export const radio = new class RadioEngine {
             this.prefetchAudio = new Audio();
             this.prefetchAudio.crossOrigin = 'anonymous';
             this.prefetchAudio.preload = 'auto';
+            this.prefetchAudio.setAttribute('playsinline', '');
         }
         this.prefetchAudio.src = this._trackUrl(file);
         this.prefetchAudio.load();
+    }
+
+    _triggerCrossfade() {
+        if (this._crossfading || !this.nextTrack || !this.audio) return;
+        const incoming = this.prefetchAudio;
+        if (!incoming || !incoming.src || incoming.readyState < 2) return;
+
+        this._crossfading = true;
+        const outgoing = this.audio;
+        const targetVol = this.volume;
+        const nextTrackObj = this.nextTrack;
+        const nextIdx = (this.currentTrackIndex + 1) % this.playlist.length;
+
+        try {
+            incoming.currentTime = 0;
+            incoming.volume = 0.01;
+            const playPromise = incoming.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch(() => { this._crossfading = false; });
+            }
+        } catch {
+            this._crossfading = false;
+            return;
+        }
+
+        const steps = 20;
+        const stepMs = 120;
+        let step = 0;
+        clearInterval(this._crossfadeTimer);
+        this._crossfadeTimer = setInterval(() => {
+            step++;
+            const ratio = Math.min(1, step / steps);
+            try {
+                incoming.volume = Math.min(1, Math.max(0, targetVol * ratio));
+                outgoing.volume = Math.min(1, Math.max(0, targetVol * (1 - ratio)));
+            } catch {}
+            if (step >= steps) {
+                clearInterval(this._crossfadeTimer);
+                try { outgoing.pause(); outgoing.volume = targetVol; } catch {}
+                if (!IS_MOBILE && this.sourceNode) {
+                    const posSec = incoming.currentTime || 0;
+                    outgoing.src = incoming.src;
+                    outgoing.onloadedmetadata = () => {
+                        outgoing.onloadedmetadata = null;
+                        try { outgoing.currentTime = posSec; } catch {}
+                        outgoing.play().catch(() => {});
+                        incoming.pause();
+                    };
+                    outgoing.load();
+                } else {
+                    const oldAudio = this.audio;
+                    this.audio = incoming;
+                    this.prefetchAudio = oldAudio;
+                    this.prefetchedFile = null;
+                    this._attachEvents(this.audio);
+                }
+                this.currentTrackIndex = nextIdx;
+                this.currentTrack = nextTrackObj;
+                this.nextTrack = this.playlist[(nextIdx + 1) % this.playlist.length];
+                const startedAt = Math.floor(Date.now() / 1000 - (this.audio.currentTime || 0));
+                if (this.onTrackChange) {
+                    this.onTrackChange({
+                        title: nextTrackObj.title,
+                        artist: nextTrackObj.artist,
+                        duration: nextTrackObj.duration,
+                        started_at: startedAt
+                    });
+                }
+                this._crossfading = false;
+            }
+        }, stepMs);
+    }
+
+    _attachEvents(audio) {
+        if (!audio || audio._eventsBound) return;
+        audio._eventsBound = true;
+        audio.addEventListener('ended', () => {
+            if (!this.shouldBePlaying) return;
+            this._loadLivePosition(true);
+        });
+        audio.addEventListener('timeupdate', () => {
+            if (!this.shouldBePlaying || !this.nextTrack) return;
+            if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+            const remaining = audio.duration - audio.currentTime;
+            if (remaining <= 15) this._prefetchNext(this.nextTrack.file);
+            if (remaining <= 2.6 && remaining > 0.2 && !this._crossfading) this._triggerCrossfade();
+        });
+    }
+
+    getRecentHistory(count = 5) {
+        if (!this.playlist.length) return [];
+        const pos = this.getLivePosition();
+        const cur = pos ? pos.index : 0;
+        const out = [];
+        const n = Math.min(count, Math.max(0, this.playlist.length - 1));
+        for (let i = 1; i <= n; i++) {
+            const idx = (cur - i + this.playlist.length) % this.playlist.length;
+            const t = this.playlist[idx];
+            out.push({ title: t.title, artist: t.artist, duration: t.duration });
+        }
+        return out;
+    }
+
+    fadeOutAndPause(durationMs = 2000) {
+        if (!this.audio || !this.isPlaying) { this.pause(); return; }
+        const startVol = this.volume;
+        const steps = 16;
+        let step = 0;
+        const timer = setInterval(() => {
+            step++;
+            try { this.audio.volume = Math.max(0, startVol * (1 - step / steps)); } catch {}
+            if (step >= steps) {
+                clearInterval(timer);
+                this.pause();
+                try { this.audio.volume = startVol; } catch {}
+            }
+        }, Math.max(50, Math.floor(durationMs / steps)));
     }
 
     _initAudioGraph() {
