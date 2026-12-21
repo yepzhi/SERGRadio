@@ -222,7 +222,13 @@ export const radio = new class RadioEngine {
         this.currentTrack = pos.track;
         this.nextTrack = pos.nextTrack;
         if (changed && this.onTrackChange) {
-            this.onTrackChange({ title: pos.track.title, artist: pos.track.artist });
+            const startedAt = Math.floor(Date.now() / 1000 - pos.offset);
+            this.onTrackChange({
+                title: pos.track.title,
+                artist: pos.track.artist,
+                duration: pos.track.duration,
+                started_at: startedAt
+            });
         }
     }
 
@@ -239,7 +245,15 @@ export const radio = new class RadioEngine {
         this.currentTrack = pos.track;
         this.nextTrack = pos.nextTrack;
 
-        if (this.onTrackChange) this.onTrackChange({ title: pos.track.title, artist: pos.track.artist });
+        const startedAt = Math.floor(Date.now() / 1000 - pos.offset);
+        if (this.onTrackChange) {
+            this.onTrackChange({
+                title: pos.track.title,
+                artist: pos.track.artist,
+                duration: pos.track.duration,
+                started_at: startedAt
+            });
+        }
         if (this.onLoadStart) this.onLoadStart();
         if (this.onBufferingChange) this.onBufferingChange(true);
 
@@ -328,16 +342,22 @@ export const radio = new class RadioEngine {
 
     _startStatsTicker() {
         this._stopStatsTicker();
-        this._statsInterval = setInterval(() => {
-            if (!this.isPlaying) return;
-            this.sessionTotalBytes += 16000;
+        const emit = () => {
             if (this.onNetworkStats) {
                 this.onNetworkStats({
-                    bitrate: 128,
+                    total: this.sessionTotalBytes,
                     totalBytes: this.sessionTotalBytes,
+                    speed: 16000,
+                    bitrate: 128,
                     buffered: this.audio?.buffered?.length ? 10 : 0
                 });
             }
+        };
+        emit();
+        this._statsInterval = setInterval(() => {
+            if (!this.isPlaying) return;
+            this.sessionTotalBytes += 16000; // 128 kbps AAC HQ = 16 KB/s
+            emit();
         }, 1000);
     }
 
