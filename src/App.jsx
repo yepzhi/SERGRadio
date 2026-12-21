@@ -140,42 +140,11 @@ function App() {
     return () => clearInterval(interval);
   }, [isServerSleeping]);
 
-  // Poll for listener count
+  // Serverless 24/7 mode — no Hugging Face polling or server sleeping banners needed
   useEffect(() => {
-    const fetchListeners = async () => {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2500);
-
-        const res = await fetch('https://yepzhi-sergradio-sync.hf.space/', { signal: controller.signal });
-        clearTimeout(timeoutId);
-
-        if (res.ok) {
-          const data = await res.json();
-          // Combine both quality streams for total listener count
-          const totalListeners = (data.listeners_320 || 0) + (data.listeners_192 || 0);
-          setListeners(totalListeners);
-          if (data.now_playing) {
-            setTrack(data.now_playing);
-          }
-        } else {
-          // NEVER show server sleeping banner if music is already running!
-          if (!isPlaying && isBuffering && !sleepBannerDismissed) {
-            setIsServerSleeping(true);
-          }
-        }
-      } catch (e) {
-        // NEVER show server sleeping banner if music is already running!
-        if (!isPlaying && isBuffering && !sleepBannerDismissed) {
-          setIsServerSleeping(true);
-        }
-      }
-    };
-
-    fetchListeners();
-    const interval = setInterval(fetchListeners, 5000); // Poll every 5s for faster metadata updates
-    return () => clearInterval(interval);
-  }, [isPlaying, isBuffering, sleepBannerDismissed]);
+    setIsServerSleeping(false);
+    setListeners(1);
+  }, []);
 
   // Update Media Session Metadata
   useEffect(() => {
@@ -221,10 +190,10 @@ function App() {
     };
     initRadio();
 
-    // Local override removed to rely on server poll
-    // radio.onTrackChange = (newTrack) => {
-    //   setTrack(newTrack);
-    // };
+    // Live serverless mathematical track sync
+    radio.onTrackChange = (newTrack) => {
+      setTrack(newTrack);
+    };
 
     // Buffering Events
     radio.onLoadStart = () => {

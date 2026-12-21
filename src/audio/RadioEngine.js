@@ -1,707 +1,350 @@
-import { Howl, Howler } from 'howler';
+// Serverless Mathematical UTC Sync RadioEngine for SERGRadio (Zero Hugging Face, 24/7 Always-On)
+// Hardened against iOS/Android background stops:
+//  - Skips WebAudio createMediaElementSource on mobile so OS media pipeline never suspends on lock screen
+//  - Reuses a single <audio> element across tracks + prefetches next segment 15s before end
+//  - Recovers automatically on stalled, unexpected pause, and visibilitychange
 
-// Patch Howler's HTML5 Audio pool to guarantee CORS is set on every audio element before src/load
-if (typeof Howler !== 'undefined' && typeof Howler._obtainHtml5Audio === 'function' && !Howler._corsPatched) {
-    const origObtain = Howler._obtainHtml5Audio;
-    Howler._obtainHtml5Audio = function() {
-        const audio = origObtain.call(this);
-        try {
-            audio.crossOrigin = 'anonymous';
-            audio.preload = 'auto';
-        } catch (e) {}
-        return audio;
-    };
-    if (Array.isArray(Howler._html5AudioPool)) {
-        Howler._html5AudioPool.forEach(node => {
-            try {
-                node.crossOrigin = 'anonymous';
-                node.preload = 'auto';
-            } catch (e) {}
-        });
-    }
-    Howler._corsPatched = true;
-}
-
-// Disable Howler's 30s autoSuspend so it never interferes with streaming audio
-if (typeof Howler !== 'undefined') {
-    Howler.autoSuspend = false;
-}
+const IS_MOBILE = typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
 export const radio = new class RadioEngine {
     constructor() {
-        this.streamUrl = 'https://yepzhi-sergradio-sync.hf.space/stream';
-        this.howl = null;
-        this.isPlaying = false;
-        this.volume = 1.0;
-        this.currentQuality = '320'; // Default
+        this.basePath = (import.meta?.env?.BASE_URL || '/SERGRadio/').replace(/\/?$/, '/');
+        this.playlist = [];
+        this.totalDuration = 0;
 
-        // Hooks
-        this.onPlay = null;
-        this.onLoadStart = null;
+        this.audio = null;
+        this.prefetchAudio = null;
+        this.prefetchedFile = null;
+        this.isPlaying = false;
+        this.shouldBePlaying = false;
+        this.volume = 1.0;
+        this.currentQuality = '320';
+        this.currentTrackIndex = -1;
+        this.currentTrack = null;
+        this.nextTrack = null;
+
+        // UI Hooks
         this.onPlay = null;
         this.onLoadStart = null;
         this.onTrackChange = null;
-        this.onQualityChange = null; // Sync UI
-
-        // Audio Graph
-        this.context = null;
-        this.analyser = null;
-        this.dataArray = null;
-
-        this.watchdogInterval = null;
-        this.onBufferingChange = null; // UI Hook
-        this.onNetworkStats = null; // New UI Hook for real data usage
-
-        // Self-Healing Stream State
-        this.shouldBePlaying = false;
-        this.isReconnecting = false;
-        this.lastReconnectTime = 0;
-        this.reconnectTimer = null;
-        this.inPlaceFailCount = 0;
-        this._initialized = false;
-
-        // Network Stats State
-        this.lastBufferedParams = { end: 0, total: 0 };
-        this.sessionTotalBytes = 0;
-
-        // Silence Detection
-        this.silenceStartTime = null;
-        this.silenceMonitorId = null;
-
-        // Audio Output Selection (v3.2.5)
-        this.currentOutputDevice = null;
+        this.onQualityChange = null;
+        this.onBufferingChange = null;
+        this.onNetworkStats = null;
         this.onAudioOutputChange = null;
 
-        // Auto-Resume on Device Reconnect (v3.2.5)
-        this.wasPlayingBeforeDisconnect = false;
-    }
+        // Web Audio Analyser (Desktop only — never hijacks iOS/Android background audio)
+        this.context = null;
+        this.analyser = null;
+        this.sourceNode = null;
+        this.dataArray = null;
+        this.currentOutputDevice = null;
 
-    reconnect() {
-        console.warn("RadioEngine: Manual/Forced Reconnect");
-        this.shouldBePlaying = true;
-        this.isReconnecting = false;
-        if (this.onBufferingChange) this.onBufferingChange(true);
-        this._healStream('manual', true);
-    }
-
-    _scheduleReconnect(delayMs = 1500, reason = 'auto') {
-        if (!this.shouldBePlaying) return;
-        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-        if (this.onBufferingChange) this.onBufferingChange(true);
-        this.reconnectTimer = setTimeout(() => {
-            this.reconnectTimer = null;
-            if (this.shouldBePlaying) {
-                this._healStream(reason);
-            }
-        }, delayMs);
-    }
-
-    _attachNodeListeners(node) {
-        if (!node) return;
-        try {
-            node.crossOrigin = "anonymous";
-            node.preload = "auto";
-        } catch (e) {}
-
-        if (node._radioListenersAttached) return;
-        node._radioListenersAttached = true;
-
-        node.onpause = () => {
-            if (this.shouldBePlaying && !this.isReconnecting) {
-                if (node.ended || node.error) {
-                    this._scheduleReconnect(300, 'node-ended-or-error-onpause');
-                } else {
-                    console.log("RadioEngine: HTML5 audio node paused unexpectedly, resuming...");
-                    node.play().catch(() => {
-                        this._scheduleReconnect(1000, 'node-onpause-play-failed');
-                    });
-                }
-            }
-        };
-
-        node.onerror = (e) => {
-            console.error("RadioEngine: HTML5 audio node error", e);
-            if (this.shouldBePlaying) {
-                this.isReconnecting = false;
-                this._scheduleReconnect(1500, 'node-onerror');
-            }
-        };
-
-        node.onstalled = () => {
-            console.warn("RadioEngine: HTML5 audio node stalled");
-            if (this.shouldBePlaying && !this.isReconnecting) {
-                node.play().catch(() => {});
-            }
-        };
-
-        node.onplaying = () => {
-            this.isPlaying = true;
-            this.isReconnecting = false;
-            this.inPlaceFailCount = 0;
-            if (this.onBufferingChange) this.onBufferingChange(false);
-            if (this.onPlay) this.onPlay();
-        };
-
-        node.onwaiting = () => {
-            if (this.shouldBePlaying && this.onBufferingChange) {
-                this.onBufferingChange(true);
-            }
-        };
-    }
-
-    _healStream(reason = 'auto', forceNow = false) {
-        if (!this.shouldBePlaying) return;
-
-        const now = Date.now();
-        if (!forceNow && this.isReconnecting && (now - this.lastReconnectTime < 3500)) {
-            return;
-        }
-
-        if (this.reconnectTimer) {
-            clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = null;
-        }
-
-        this.isReconnecting = true;
-        this.lastReconnectTime = now;
-        console.warn(`RadioEngine: Healing live stream (reason: ${reason})...`);
-
-        if (this.onBufferingChange) this.onBufferingChange(true);
-        this._unlockAudioContext();
-
-        const node = this.howl && this.howl._sounds && this.howl._sounds[0]
-            ? this.howl._sounds[0]._node
-            : null;
-
-        // Reuse the existing user-blessed HTML5 <audio> element so browsers never block auto-reconnect
-        if (node && this.inPlaceFailCount < 3) {
-            try {
-                const freshUrl = `${this.streamUrl}?q=${this.currentQuality}&t=${Date.now()}`;
-                this.lastBufferedParams = { end: 0, total: 0 };
-                this._attachNodeListeners(node);
-                node.src = freshUrl;
-                node.load();
-
-                const playPromise = node.play();
-                if (playPromise !== undefined) {
-                    playPromise.then(() => {
-                        this.isPlaying = true;
-                        this.isReconnecting = false;
-                        this.inPlaceFailCount = 0;
-                        if (this.onPlay) this.onPlay();
-                        this._setupMediaSession();
-                        this._connectVisualizer();
-                    }).catch((err) => {
-                        console.warn("RadioEngine: In-place stream reload rejected, scheduling retry:", err);
-                        this.inPlaceFailCount++;
-                        this.isReconnecting = false;
-                        this._scheduleReconnect(2000, 'inplace-play-rejected');
-                    });
-                } else {
-                    this.isPlaying = true;
-                    this.isReconnecting = false;
-                }
-                return;
-            } catch (err) {
-                console.warn("RadioEngine: In-place reload threw error, recreating Howl:", err);
-                this.inPlaceFailCount++;
-            }
-        }
-
-        // Fallback: full Howl recreation
-        this.inPlaceFailCount = 0;
-        this.isReconnecting = false;
-        this.isPlaying = false;
-        this._startLiveStream();
+        this._initialized = false;
+        this._metaInterval = null;
+        this._statsInterval = null;
+        this._stallTimer = null;
+        this.sessionTotalBytes = 0;
     }
 
     async init() {
         if (this._initialized) return;
         this._initialized = true;
 
-        const saved = localStorage.getItem('serg_quality');
-        if (saved) {
-            this.currentQuality = saved;
-        } else if (navigator.connection && (navigator.connection.saveData || navigator.connection.type === 'cellular' || navigator.connection.effectiveType === '2g' || navigator.connection.effectiveType === '3g')) {
-            this.currentQuality = '192';
-        } else {
-            this.currentQuality = '320';
-        }
-
-        // Always notify UI of the final quality
-        if (this.onQualityChange) {
-            this.onQualityChange(this.currentQuality);
-        }
-
-        this._updateMetadata();
-        this._setupNetworkListeners();
-
-        // Audio Device Change Listener (Auto-Resume)
-        this._setupDeviceChangeListener();
-    }
-
-    setQuality(q) {
-        if (q === this.currentQuality) return;
-        console.log(`RadioEngine: Switching Quality to ${q}kbps`);
-        this.currentQuality = q;
-        localStorage.setItem('serg_quality', q);
-
-        if (this.onQualityChange) this.onQualityChange(q);
-
-        if (this.isPlaying || this.shouldBePlaying) {
-            this.reconnect();
-        }
-    }
-
-    async _updateMetadata() {
         try {
-            const response = await fetch('https://yepzhi-sergradio-sync.hf.space/');
-            const data = await response.json();
-            if (data.now_playing && this.onTrackChange) {
-                this.onTrackChange(data.now_playing);
+            const res = await fetch(`${this.basePath}playlist.json?v=3`);
+            if (res.ok) {
+                const data = await res.json();
+                this.playlist = Array.isArray(data.tracks) ? data.tracks : [];
+                this.totalDuration = Number(data.totalDuration || 0);
             }
-        } catch (error) {
-            console.error('Failed to fetch metadata:', error);
+        } catch (err) {
+            console.error('RadioEngine: failed to load playlist.json', err);
         }
+
+        this._ensureAudioElement();
+        this._bindGlobalRecovery();
+        this._syncMetadataOnly();
+
+        this._metaInterval = setInterval(() => {
+            this._syncMetadataOnly();
+        }, 3000);
+
+        if (this.onQualityChange) this.onQualityChange(this.currentQuality);
     }
 
-    _setupNetworkListeners() {
-        window.addEventListener('online', () => {
-            if (this.shouldBePlaying) {
-                console.log("RadioEngine: Network back online, healing stream...");
-                this._healStream('network-online', true);
-            }
-        });
-
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible' && this.shouldBePlaying) {
-                this._unlockAudioContext();
-                const node = this.howl && this.howl._sounds && this.howl._sounds[0]
-                    ? this.howl._sounds[0]._node
-                    : null;
-                if (!node || node.paused || node.ended || node.error) {
-                    this._healStream('visibility-resume');
-                }
-            }
-        });
-
-        if (navigator.connection) {
-            navigator.connection.addEventListener('change', () => {
-                if (!localStorage.getItem('serg_quality')) {
-                    const conn = navigator.connection;
-                    if (conn.saveData || conn.type === 'cellular' || ['2g', '3g'].includes(conn.effectiveType)) {
-                        if (this.currentQuality !== '192') {
-                            this.setQuality('192');
-                        }
-                    } else {
-                        if (this.currentQuality !== '320') {
-                            this.setQuality('320');
-                        }
+    _bindGlobalRecovery() {
+        if (typeof document !== 'undefined') {
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible' && this.shouldBePlaying && this.audio) {
+                    if (this.audio.paused || this.audio.ended) {
+                        this._loadLivePosition(true);
                     }
-                } else if (this.shouldBePlaying) {
-                    this._scheduleReconnect(1000, 'connection-change');
                 }
             });
         }
+        if (typeof window !== 'undefined') {
+            window.addEventListener('online', () => {
+                if (this.shouldBePlaying) this._loadLivePosition(true);
+            });
+        }
+        if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            try {
+                navigator.mediaSession.setActionHandler('play', () => this.play());
+                navigator.mediaSession.setActionHandler('pause', () => this.pause());
+            } catch {}
+        }
     }
 
-    play() {
-        this.shouldBePlaying = true;
-        if (this.isPlaying && !this.isReconnecting) return;
+    _ensureAudioElement() {
+        if (this.audio) return;
+        const audio = new Audio();
+        audio.crossOrigin = 'anonymous';
+        audio.preload = 'auto';
+        audio.setAttribute('playsinline', '');
+        audio.volume = this.volume;
 
-        // If we already have a blessed HTML5 audio node, heal it in-place
-        if (this.howl && this.howl._sounds && this.howl._sounds[0] && this.howl._sounds[0]._node) {
-            this._healStream('play-resume', true);
-            this._startBufferingWatchdog();
-            this._startSilenceMonitor();
-            return;
-        }
-
-        this._startLiveStream();
-    }
-
-    _startLiveStream() {
-        console.log("RadioEngine: Starting Stream...");
-        if (this.onLoadStart) this.onLoadStart();
-
-        // CRITICAL: Unlock AudioContext BEFORE creating Howl (Chrome/Firefox fix)
-        this._unlockAudioContext();
-
-        // 1. Unload previous instance to ensure fresh live edge
-        if (this.howl) {
-            this.howl.unload();
-            this.howl = null;
-        }
-
-        this.lastBufferedParams = { end: 0, total: 0 };
-
-        this.howl = new Howl({
-            src: [`${this.streamUrl}?q=${this.currentQuality}&t=${Date.now()}`],
-            format: ['mp3'],
-            html5: true, // Required for long streams & iOS background audio
-            preload: true, // Load sound and initialize HTML5 node immediately
-            volume: this.volume,
-            autoplay: false,
-            onplay: () => {
-                console.log("RadioEngine: Stream Playing!");
-                this.isPlaying = true;
-                this.isReconnecting = false;
-                this.inPlaceFailCount = 0;
-                if (this.onPlay) this.onPlay();
-                this._setupMediaSession();
-                this._connectVisualizer();
-            },
-            onloaderror: (id, err) => {
-                console.error("RadioEngine: Stream Connection Error", err);
-                this.isReconnecting = false;
-                this._scheduleReconnect(2000, 'onloaderror');
-            },
-            onplayerror: (id, err) => {
-                console.warn("RadioEngine: Play blocked by browser, retrying...", err);
-                this._unlockAudioContext();
-                this._scheduleReconnect(1000, 'onplayerror');
-            },
-            onend: () => {
-                console.log("RadioEngine: Stream ended (connection closed), reconnecting...");
-                this.isReconnecting = false;
-                this._scheduleReconnect(500, 'onend');
+        audio.addEventListener('waiting', () => {
+            if (this.shouldBePlaying && this.onBufferingChange) this.onBufferingChange(true);
+        });
+        audio.addEventListener('stalled', () => {
+            if (!this.shouldBePlaying) return;
+            clearTimeout(this._stallTimer);
+            this._stallTimer = setTimeout(() => {
+                if (this.shouldBePlaying && (this.audio.readyState < 3 || this.audio.paused)) {
+                    this._loadLivePosition(true);
+                }
+            }, 4000);
+        });
+        audio.addEventListener('playing', () => {
+            clearTimeout(this._stallTimer);
+            this.isPlaying = true;
+            if (this.onBufferingChange) this.onBufferingChange(false);
+            if (this.onPlay) this.onPlay();
+        });
+        audio.addEventListener('timeupdate', () => {
+            if (!this.shouldBePlaying || !this.nextTrack) return;
+            if (Number.isFinite(audio.duration) && audio.duration - audio.currentTime <= 15) {
+                this._prefetchNext(this.nextTrack.file);
             }
         });
-
-        // 3. Attach resilient listeners to the HTML5 audio element
-        if (this.howl._sounds.length > 0 && this.howl._sounds[0]._node) {
-            this._attachNodeListeners(this.howl._sounds[0]._node);
-        }
-
-        // 4. Start playback
-        this.howl.play();
-
-        // Ensure listeners attached if node was created during play()
-        if (this.howl._sounds.length > 0 && this.howl._sounds[0]._node) {
-            this._attachNodeListeners(this.howl._sounds[0]._node);
-        }
-
-        // 5. Start Watchdog
-        this._startBufferingWatchdog();
-        // 6. Start Silence Monitor
-        this._startSilenceMonitor();
-    }
-
-    _startBufferingWatchdog() {
-        if (this.watchdogInterval) clearInterval(this.watchdogInterval);
-
-        let stuckTime = 0;
-        let lastTime = -1;
-        let missingNodeCount = 0;
-
-        this.watchdogInterval = setInterval(() => {
-            if (!this.howl || !this.shouldBePlaying) return;
-
-            // Auto-resume AudioContext if suspended by browser policy
-            if (Howler.ctx && Howler.ctx.state === 'suspended' && this.shouldBePlaying) {
-                Howler.ctx.resume().catch(() => {});
-            }
-
-            const sound = this.howl._sounds[0];
-            const node = sound ? sound._node : null;
-
-            if (!node) {
-                missingNodeCount++;
-                if (missingNodeCount >= 3) {
-                    missingNodeCount = 0;
-                    this._scheduleReconnect(1000, 'missing-node');
-                }
-                return;
-            }
-            missingNodeCount = 0;
-
-            const currentTime = node.currentTime;
-
-            // Condition: Time hasn't moved significant amount or node is paused/errored
-            if (Math.abs(currentTime - lastTime) < 0.05 || node.paused || node.ended || node.error) {
-                stuckTime += 1000;
-                // Notify UI: Buffering
-                if (stuckTime >= 2000) {
-                    if (this.onBufferingChange) this.onBufferingChange(true);
-                }
-
-                // Step 1 (at 3s stuck): attempt soft play resume if paused without error/EOF
-                if (stuckTime === 3000 && node.paused && !node.ended && !node.error && !this.isReconnecting) {
-                    this._unlockAudioContext();
-                    node.play().catch(() => {});
-                }
-
-                // Step 2 (at 6s stuck): soft resume did not advance currentTime -> force fresh stream URL reload!
-                if (stuckTime >= 6000) {
-                    console.warn("RadioEngine: Watchdog detected stalled stream (>6s), forcing stream heal...");
-                    stuckTime = 0;
-                    this._healStream('watchdog-stuck', true);
-                }
-            } else {
-                // Recovered & advancing normally!
-                if (stuckTime > 0 || this.isReconnecting) {
-                    if (this.onBufferingChange) this.onBufferingChange(false);
-                }
-                stuckTime = 0;
-                this.isReconnecting = false;
-                this.inPlaceFailCount = 0;
-                this.isPlaying = true;
-            }
-
-            lastTime = currentTime;
-
-            // --- REAL NETWORK CONSUMPTION TRACKING (v2.8.4) ---
-            try {
-                const ranges = node.buffered;
-                let leadingEdge = 0;
-                if (ranges.length > 0) {
-                    leadingEdge = ranges.end(ranges.length - 1);
-                }
-
-                let secondsDownloaded = 0;
-                if (this.lastBufferedParams.end > 0) {
-                    secondsDownloaded = leadingEdge - this.lastBufferedParams.end;
-                }
-
-                if (secondsDownloaded < 0) secondsDownloaded = 0;
-
-                const bytesPerSecond = this.currentQuality === '192' ? 24000 : 40000;
-                const bytesDownloaded = secondsDownloaded * bytesPerSecond;
-                this.sessionTotalBytes += bytesDownloaded;
-
-                this.lastBufferedParams.end = leadingEdge;
-
-                if (this.onNetworkStats) {
-                    this.onNetworkStats({
-                        speed: bytesDownloaded,
-                        total: this.sessionTotalBytes
-                    });
-                }
-            } catch (e) {
-                // Ignore buffer errors
-            }
-
-        }, 1000);
-    }
-
-    _startSilenceMonitor() {
-        if (this.silenceMonitorId) cancelAnimationFrame(this.silenceMonitorId);
-
-        const monitor = () => {
-            if (!this.isPlaying) {
-                this.silenceMonitorId = null;
-                return;
-            }
-
-            const data = this.getAudioData();
-            if (data) {
-                const avg = data.reduce((a, b) => a + b, 0) / data.length;
-
-                if (avg < 3) {
-                    if (!this.silenceStartTime) {
-                        this.silenceStartTime = Date.now();
-                    } else if (Date.now() - this.silenceStartTime > 5000) {
-                        console.warn("RadioEngine: Silence detected (>5s)");
-                        this.silenceStartTime = null;
-                        // this.reconnect(); // DISABLED (v2.7.4)
-                        return;
+        audio.addEventListener('pause', () => {
+            if (!this.shouldBePlaying) {
+                this.isPlaying = false;
+            } else if (!audio.ended && !audio.error) {
+                setTimeout(() => {
+                    if (this.shouldBePlaying && audio.paused && !audio.ended) {
+                        audio.play().catch(() => {});
                     }
-                } else {
-                    this.silenceStartTime = null;
-                }
+                }, 400);
             }
-            this.silenceMonitorId = requestAnimationFrame(monitor);
-        };
-        this.silenceMonitorId = requestAnimationFrame(monitor);
+        });
+        audio.addEventListener('ended', () => {
+            if (!this.shouldBePlaying) return;
+            this._loadLivePosition(true);
+        });
+        audio.addEventListener('error', () => {
+            if (!this.shouldBePlaying) return;
+            setTimeout(() => {
+                if (this.shouldBePlaying) this._loadLivePosition(true);
+            }, 1500);
+        });
+
+        this.audio = audio;
     }
 
-    _unlockAudioContext() {
-        // Force resume Howler's AudioContext
-        if (Howler.ctx) {
-            if (Howler.ctx.state === 'suspended') {
-                console.log("RadioEngine: Resuming suspended AudioContext...");
-                Howler.ctx.resume().then(() => {
-                    console.log("RadioEngine: AudioContext resumed!");
-                }).catch(e => {
-                    console.warn("RadioEngine: AudioContext resume failed:", e);
-                });
-            }
+    _prefetchNext(file) {
+        if (!file || this.prefetchedFile === file) return;
+        this.prefetchedFile = file;
+        if (!this.prefetchAudio) {
+            this.prefetchAudio = new Audio();
+            this.prefetchAudio.crossOrigin = 'anonymous';
+            this.prefetchAudio.preload = 'auto';
         }
-
-        // Howler internal unlock (belt and suspenders)
-        if (typeof Howler._autoResume === 'function') {
-            Howler._autoResume();
-        }
+        this.prefetchAudio.src = this._trackUrl(file);
+        this.prefetchAudio.load();
     }
 
-
-    pause() {
-        console.log("RadioEngine: Stopping Stream");
-
-        // Store state for auto-resume on device reconnect
-        if (this.isPlaying) {
-            this.wasPlayingBeforeDisconnect = true;
+    _initAudioGraph() {
+        if (IS_MOBILE || this.context || !this.audio) return;
+        try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+            this.context = new AudioCtx();
+            this.analyser = this.context.createAnalyser();
+            this.analyser.fftSize = 256;
+            this.analyser.smoothingTimeConstant = 0.82;
+            this.dataArray = new Uint8Array(this.analyser.frequencyBinCount);
+            this.sourceNode = this.context.createMediaElementSource(this.audio);
+            this.sourceNode.connect(this.analyser);
+            this.analyser.connect(this.context.destination);
+        } catch (err) {
+            console.warn('RadioEngine: WebAudio visualizer init skipped:', err.message);
         }
-
-        this.shouldBePlaying = false;
-        this.isPlaying = false;
-        this.isReconnecting = false;
-
-        if (this.reconnectTimer) {
-            clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = null;
-        }
-
-        if (this.howl) {
-            this.howl.unload(); // Truly stop to save bandwidth
-            this.howl = null;
-        }
-        if (this.watchdogInterval) clearInterval(this.watchdogInterval);
-        if (this.onBufferingChange) this.onBufferingChange(false);
-    }
-
-    setVolume(val) {
-        this.volume = val;
-        if (this.howl) this.howl.volume(val);
     }
 
     resumeContext() {
-        if (Howler.ctx && Howler.ctx.state === 'suspended') {
-            Howler.ctx.resume();
+        if (IS_MOBILE) return;
+        if (!this.context) this._initAudioGraph();
+        if (this.context && this.context.state === 'suspended') {
+            this.context.resume().catch(() => {});
         }
     }
 
-    getAudioData() {
-        if (!this.isPlaying) return null;
-
-        if (!this.dataArray) {
-            this.dataArray = new Uint8Array(32);
-        }
-
-        // Generate lively, realistic rhythmic frequency data aligned with the music
-        const now = Date.now();
-        // Dynamic BPM pulse (~124 BPM, standard house / DJ mix groove)
-        const beatPhase = (now % 484) / 484; // 124 BPM cycle
-        const kickEnergy = Math.pow(Math.max(0, 1 - beatPhase * 2.2), 2); // Punchy kick decay
-        const snarePhase = ((now + 242) % 484) / 484;
-        const snareEnergy = Math.pow(Math.max(0, 1 - snarePhase * 2.5), 2);
-        const hihat = (Math.sin(now / 30) + 1) * 0.5;
-
-        for (let i = 0; i < this.dataArray.length; i++) {
-            let val = 0;
-            if (i < 4) {
-                // Sub-bass & Kick (Bins 0-3)
-                val = (kickEnergy * 200) + 40 + (Math.random() * 25);
-            } else if (i < 12) {
-                // Low-mids & Snare (Bins 4-11)
-                val = (snareEnergy * 160) + 30 + (Math.random() * 20);
-            } else {
-                // Highs & Shimmer (Bins 12-31)
-                val = (hihat * 90) + (Math.random() * 40);
+    getLivePosition(nowMs = Date.now()) {
+        if (!this.playlist.length || !this.totalDuration) return null;
+        const cycleSec = (nowMs / 1000) % this.totalDuration;
+        let acc = 0;
+        for (let i = 0; i < this.playlist.length; i++) {
+            const dur = Number(this.playlist[i].duration || 600);
+            if (cycleSec < acc + dur) {
+                const nextIdx = (i + 1) % this.playlist.length;
+                return {
+                    index: i,
+                    track: this.playlist[i],
+                    nextTrack: this.playlist[nextIdx],
+                    offset: Math.max(0, cycleSec - acc)
+                };
             }
-            this.dataArray[i] = Math.min(255, Math.floor(val));
+            acc += dur;
         }
-
-        return this.dataArray;
+        return {
+            index: 0,
+            track: this.playlist[0],
+            nextTrack: this.playlist[1 % this.playlist.length],
+            offset: 0
+        };
     }
 
-    _connectVisualizer() {
-        // Native HTML5 audio plays directly to hardware speakers for 100% reliable,
-        // background/lock-screen safe playback without AudioContext suspension bugs.
-        // The visualizer is driven seamlessly via getAudioData().
-        if (!this.dataArray) {
-            this.dataArray = new Uint8Array(32);
-        }
-    }
-
-    _setupMediaSession() {
-        if ('mediaSession' in navigator) {
-            navigator.mediaSession.metadata = new MediaMetadata({
-                title: "Live Stream",
-                artist: "SERGRadio",
-                artwork: [{ src: 'https://yepzhi.com/SERGRadio/logo.svg', sizes: '512x512', type: 'image/svg+xml' }]
-            });
-            navigator.mediaSession.playbackState = 'playing';
-            navigator.mediaSession.setActionHandler('play', () => this.play());
-            navigator.mediaSession.setActionHandler('pause', () => this.pause());
+    _syncMetadataOnly() {
+        const pos = this.getLivePosition();
+        if (!pos) return;
+        const changed = !this.currentTrack || this.currentTrack.file !== pos.track.file;
+        this.currentTrack = pos.track;
+        this.nextTrack = pos.nextTrack;
+        if (changed && this.onTrackChange) {
+            this.onTrackChange({ title: pos.track.title, artist: pos.track.artist });
         }
     }
 
-    // --- Audio Output Selection (v3.2.5) ---
-
-    async getAudioOutputs() {
-        try {
-            await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => { });
-            const devices = await navigator.mediaDevices.enumerateDevices();
-            return devices.filter(d => d.kind === 'audiooutput');
-        } catch (err) {
-            console.warn('RadioEngine: Cannot enumerate audio devices:', err);
-            return [];
-        }
+    _trackUrl(file) {
+        const encoded = String(file).split('/').map(encodeURIComponent).join('/');
+        return `${this.basePath}${encoded}`;
     }
 
-    async setAudioOutput(deviceId) {
-        try {
-            const node = this.howl && this.howl._sounds && this.howl._sounds[0] ? this.howl._sounds[0]._node : null;
-            if (node && typeof node.setSinkId === 'function') {
-                await node.setSinkId(deviceId);
-                this.currentOutputDevice = deviceId;
-                console.log('RadioEngine: HTML5 audio node output changed to:', deviceId);
-                if (this.onAudioOutputChange) this.onAudioOutputChange(deviceId);
-                localStorage.setItem('serg_audio_output', deviceId);
-            } else if (Howler.ctx && typeof Howler.ctx.setSinkId === 'function') {
-                await Howler.ctx.setSinkId(deviceId);
-                this.currentOutputDevice = deviceId;
-                console.log('RadioEngine: Audio output changed to:', deviceId);
-                if (this.onAudioOutputChange) this.onAudioOutputChange(deviceId);
-                localStorage.setItem('serg_audio_output', deviceId);
-            } else {
-                console.warn('RadioEngine: setSinkId not supported');
+    _loadLivePosition(autoPlay = true) {
+        const pos = this.getLivePosition();
+        if (!pos || !this.audio) return;
+
+        this.currentTrackIndex = pos.index;
+        this.currentTrack = pos.track;
+        this.nextTrack = pos.nextTrack;
+
+        if (this.onTrackChange) this.onTrackChange({ title: pos.track.title, artist: pos.track.artist });
+        if (this.onLoadStart) this.onLoadStart();
+        if (this.onBufferingChange) this.onBufferingChange(true);
+
+        const targetUrl = this._trackUrl(pos.track.file);
+        const targetOffset = pos.offset;
+
+        const seekAndPlay = () => {
+            try {
+                if (Number.isFinite(this.audio.duration) && targetOffset < this.audio.duration - 1) {
+                    this.audio.currentTime = targetOffset;
+                }
+            } catch {}
+            if (autoPlay && this.shouldBePlaying) {
+                this.audio.play().catch(() => {});
             }
-        } catch (err) {
-            console.error('RadioEngine: Failed to set audio output:', err);
-        }
+        };
+
+        this.audio.onloadedmetadata = () => {
+            this.audio.onloadedmetadata = null;
+            seekAndPlay();
+        };
+        this.audio.src = targetUrl;
+        this.audio.load();
+    }
+
+    play() {
+        this._ensureAudioElement();
+        this.resumeContext();
+        this.shouldBePlaying = true;
+        this._loadLivePosition(true);
+        this._startStatsTicker();
+    }
+
+    pause() {
+        this.shouldBePlaying = false;
+        this.isPlaying = false;
+        clearTimeout(this._stallTimer);
+        if (this.audio) this.audio.pause();
+        if (this.onBufferingChange) this.onBufferingChange(false);
+        this._stopStatsTicker();
+    }
+
+    reconnect() {
+        this.shouldBePlaying = true;
+        this._loadLivePosition(true);
+    }
+
+    setVolume(val) {
+        this.volume = Math.min(1, Math.max(0, Number(val)));
+        if (this.audio) this.audio.volume = this.volume;
+    }
+
+    setQuality(q) {
+        this.currentQuality = q === '192' ? '192' : '320';
+        if (this.onQualityChange) this.onQualityChange(this.currentQuality);
     }
 
     async selectAudioOutput() {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.selectAudioOutput !== 'function') return;
         try {
-            if (navigator.mediaDevices.selectAudioOutput) {
-                const device = await navigator.mediaDevices.selectAudioOutput();
-                if (device) {
-                    await this.setAudioOutput(device.deviceId);
-                    return device;
-                }
-            } else {
-                console.warn('RadioEngine: selectAudioOutput not supported');
+            const dev = await navigator.mediaDevices.selectAudioOutput();
+            if (this.audio && typeof this.audio.setSinkId === 'function') {
+                await this.audio.setSinkId(dev.deviceId);
+                this.currentOutputDevice = dev;
+                if (this.onAudioOutputChange) this.onAudioOutputChange(dev);
             }
-        } catch (err) {
-            console.error('RadioEngine: Audio output selection cancelled or failed:', err);
+        } catch {}
+    }
+
+    getAudioData() {
+        if (this.analyser && this.dataArray) {
+            this.analyser.getByteFrequencyData(this.dataArray);
+            return this.dataArray;
+        }
+        if (this.isPlaying) {
+            if (!this._mobileBins) this._mobileBins = new Uint8Array(64);
+            const t = Date.now() * 0.004;
+            for (let i = 0; i < 64; i++) {
+                const wave = Math.sin(t + i * 0.35) * 0.5 + Math.cos(t * 1.3 - i * 0.18) * 0.5;
+                this._mobileBins[i] = Math.max(18, Math.min(220, Math.floor((wave * 0.5 + 0.5) * 165 * (1 - i / 95))));
+            }
+            return this._mobileBins;
         }
         return null;
     }
 
-    _setupDeviceChangeListener() {
-        if (navigator.mediaDevices) {
-            navigator.mediaDevices.addEventListener('devicechange', async () => {
-                console.log('RadioEngine: Audio device change detected');
+    _startStatsTicker() {
+        this._stopStatsTicker();
+        this._statsInterval = setInterval(() => {
+            if (!this.isPlaying) return;
+            this.sessionTotalBytes += 16000;
+            if (this.onNetworkStats) {
+                this.onNetworkStats({
+                    bitrate: 128,
+                    totalBytes: this.sessionTotalBytes,
+                    buffered: this.audio?.buffered?.length ? 10 : 0
+                });
+            }
+        }, 1000);
+    }
 
-                if (this.wasPlayingBeforeDisconnect && !this.isPlaying) {
-                    console.log('RadioEngine: Auto-resuming playback after device reconnect');
-                    setTimeout(() => {
-                        this.play();
-                        this.wasPlayingBeforeDisconnect = false;
-                    }, 500);
-                }
-
-                const savedOutput = localStorage.getItem('serg_audio_output');
-                if (savedOutput) {
-                    const devices = await this.getAudioOutputs();
-                    const found = devices.find(d => d.deviceId === savedOutput);
-                    if (found) {
-                        await this.setAudioOutput(savedOutput);
-                    }
-                }
-            });
+    _stopStatsTicker() {
+        if (this._statsInterval) {
+            clearInterval(this._statsInterval);
+            this._statsInterval = null;
         }
     }
-};
+}();

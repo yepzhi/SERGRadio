@@ -1,0 +1,121 @@
+{
+  "version": 2,
+  "totalDuration": 34918.42,
+  "trackCount": 19,
+  "tracks": [
+    {
+      "file": "tracks_web/DOBLE_B_SAT_9_FEB_Rec_1_by_SERG_pt1.m4a",
+      "title": "DOBLE B SAT 9 FEB Rec 1 (Part 1/3)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/DOBLE_B_SAT_9_FEB_Rec_1_by_SERG_pt2.m4a",
+      "title": "DOBLE B SAT 9 FEB Rec 1 (Part 2/3)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/DOBLE_B_SAT_9_FEB_Rec_1_by_SERG_pt3.m4a",
+      "title": "DOBLE B SAT 9 FEB Rec 1 (Part 3/3)",
+      "artist": "SERG",
+      "duration": 1215.01
+    },
+    {
+      "file": "tracks_web/DOBLE_B_SAT_9_FEB_Rec_2_by_SERG_pt1.m4a",
+      "title": "DOBLE B SAT 9 FEB Rec 2 (Part 1/3)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/DOBLE_B_SAT_9_FEB_Rec_2_by_SERG_pt2.m4a",
+      "title": "DOBLE B SAT 9 FEB Rec 2 (Part 2/3)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/DOBLE_B_SAT_9_FEB_Rec_2_by_SERG_pt3.m4a",
+      "title": "DOBLE B SAT 9 FEB Rec 2 (Part 3/3)",
+      "artist": "SERG",
+      "duration": 1215.04
+    },
+    {
+      "file": "tracks_web/EVERYWHERE_SERG_EDIT_.m4a",
+      "title": "EVERYWHERE(SERG EDIT)",
+      "artist": "SERG",
+      "duration": 257.99
+    },
+    {
+      "file": "tracks_web/MIRREY_by_SERG.m4a",
+      "title": "MIRREY",
+      "artist": "SERG",
+      "duration": 239.57
+    },
+    {
+      "file": "tracks_web/SERG__REPUBLICA_DE_SAN_PEDRO_pt1.m4a",
+      "title": "SERG @REPUBLICA DE SAN PEDRO (Part 1/4)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/SERG__REPUBLICA_DE_SAN_PEDRO_pt2.m4a",
+      "title": "SERG @REPUBLICA DE SAN PEDRO (Part 2/4)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/SERG__REPUBLICA_DE_SAN_PEDRO_pt3.m4a",
+      "title": "SERG @REPUBLICA DE SAN PEDRO (Part 3/4)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/SERG__REPUBLICA_DE_SAN_PEDRO_pt4.m4a",
+      "title": "SERG @REPUBLICA DE SAN PEDRO (Part 4/4)",
+      "artist": "SERG",
+      "duration": 2399.94
+    },
+    {
+      "file": "tracks_web/Serg__Backroom_HMO_pt1.m4a",
+      "title": "Serg @Backroom HMO (Part 1/4)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/Serg__Backroom_HMO_pt2.m4a",
+      "title": "Serg @Backroom HMO (Part 2/4)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/Serg__Backroom_HMO_pt3.m4a",
+      "title": "Serg @Backroom HMO (Part 3/4)",
+      "artist": "SERG",
+      "duration": 2700.0
+    },
+    {
+      "file": "tracks_web/Serg__Backroom_HMO_pt4.m4a",
+      "title": "Serg @Backroom HMO (Part 4/4)",
+      "artist": "SERG",
+      "duration": 535.35
+    },
+    {
+      "file": "tracks_web/Serg_Minimix_v1.m4a",
+      "title": "Serg Minimix v1",
+      "artist": "SERG",
+      "duration": 498.78
+    },
+    {
+      "file": "tracks_web/Thursdays_At_The_Decks_With_Serg.m4a",
+      "title": "Thursdays At The Decks With Serg",
+      "artist": "SERG",
+      "duration": 218.15
+    },
+    {
+      "file": "tracks_web/UP_IN_THE_CLUB_WITH_MY_HOMIES.m4a",
+      "title": "UP IN THE CLUB WITH MY HOMIES",
+      "artist": "SERG",
+      "duration": 1338.59
+    }
+  ]
+}
