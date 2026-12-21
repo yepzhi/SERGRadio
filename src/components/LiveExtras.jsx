@@ -93,34 +93,34 @@ export default function LiveExtras({ track, isPlaying, accent = 'blue', stationN
         </div>
       )}
 
-      <div className="flex items-center justify-center gap-2 flex-wrap">
+      <div className="flex items-center justify-center gap-1.5 flex-wrap">
         <button
           type="button"
           onClick={() => setShowHistory(v => !v)}
-          className={`px-2.5 py-1.5 rounded-full text-[10px] font-bold uppercase tracking-wider border backdrop-blur-md flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer ${showHistory ? activeColor : 'bg-black/40 text-gray-300 border-white/10 hover:border-white/25'}`}
+          className={`px-2 py-1 rounded-full text-[9px] font-bold uppercase tracking-wider border backdrop-blur-md flex items-center gap-1 transition-all active:scale-95 cursor-pointer ${showHistory ? activeColor : 'bg-black/40 text-gray-300 border-white/10 hover:border-white/25'}`}
           title="Últimos 5 sets"
         >
-          <History size={11} />
+          <History size={10} />
           <span>Últimos 5</span>
         </button>
 
         <button
           type="button"
           onClick={handleShare}
-          className="px-2.5 py-1.5 rounded-full bg-black/40 hover:bg-black/60 text-[10px] font-bold uppercase tracking-wider text-gray-300 border border-white/10 hover:border-white/25 backdrop-blur-md flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer"
+          className="px-2 py-1 rounded-full bg-black/40 hover:bg-black/60 text-[9px] font-bold uppercase tracking-wider text-gray-300 border border-white/10 hover:border-white/25 backdrop-blur-md flex items-center gap-1 transition-all active:scale-95 cursor-pointer"
           title="Compartir estación"
         >
-          {copied ? <Check size={11} className="text-emerald-400" /> : <Share2 size={11} />}
+          {copied ? <Check size={10} className="text-emerald-400" /> : <Share2 size={10} />}
           <span>{copied ? 'Copiado' : 'Compartir'}</span>
         </button>
 
         <button
           type="button"
           onClick={cycleSleepTimer}
-          className={`px-2.5 py-1.5 rounded-full text-[10px] font-bold uppercase tracking-wider border backdrop-blur-md flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer ${sleepEndMs ? activeColor : 'bg-black/40 text-gray-300 border-white/10 hover:border-white/25'}`}
+          className={`px-2 py-1 rounded-full text-[9px] font-bold uppercase tracking-wider border backdrop-blur-md flex items-center gap-1 transition-all active:scale-95 cursor-pointer ${sleepEndMs ? activeColor : 'bg-black/40 text-gray-300 border-white/10 hover:border-white/25'}`}
           title="Temporizador de apagado (15 / 30 / 60 min)"
         >
-          <Moon size={11} />
+          <Moon size={10} />
           <span>{sleepEndMs ? fmtTime(sleepLeftSec) : 'Sleep'}</span>
         </button>
       </div>

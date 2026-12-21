@@ -685,7 +685,7 @@ function App() {
         {/* Now Playing Info */}
         <div className="text-center min-h-[60px] flex flex-col items-center justify-center z-10">
           {!isPlaying && (
-            <div className="text-sm uppercase tracking-[2px] mb-2 font-medium text-gray-500">
+            <div className="text-xs uppercase tracking-[2px] mb-1.5 font-medium text-gray-500">
               CLICK TO START
             </div>
           )}
@@ -696,12 +696,12 @@ function App() {
               <div className="relative inline-block flex flex-col items-center">
 
 
-                <h2 className="text-base md:text-xl font-bold text-white mb-1 drop-shadow-md max-w-[280px] md:max-w-[400px] text-center leading-tight">
+                <h2 className="text-sm md:text-base font-bold text-white mb-0.5 drop-shadow-md max-w-[250px] md:max-w-[340px] text-center leading-snug">
                   {track.title}
                 </h2>
               </div>
             )}
-            <p className="text-gray-400 font-light text-lg mb-1 pt-1">
+            <p className="text-gray-400 font-light text-xs md:text-sm mb-1 pt-0.5">
               Streaming Live 24/7
             </p>
             <p className="text-gray-600 text-[10px] tracking-wider font-medium">
