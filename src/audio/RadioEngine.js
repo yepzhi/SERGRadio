@@ -50,6 +50,7 @@ export const radio = new class RadioEngine {
         this._stallTimer = null;
         this._crossfading = false;
         this._crossfadeTimer = null;
+        this.clockOffsetMs = 0;
         this.sessionTotalBytes = 0;
     }
 
@@ -58,7 +59,17 @@ export const radio = new class RadioEngine {
         this._initialized = true;
 
         try {
-            const res = await fetch(`${this.basePath}playlist.json?v=3`);
+            const t0 = Date.now();
+            const res = await fetch(`${this.basePath}playlist.json?v=4`, { cache: 'no-store' });
+            const t1 = Date.now();
+            const dateHdr = res.headers.get('date');
+            if (dateHdr) {
+                const serverMs = Date.parse(dateHdr);
+                if (Number.isFinite(serverMs)) {
+                    const rttHalf = Math.round((t1 - t0) / 2);
+                    this.clockOffsetMs = (serverMs + rttHalf) - t1;
+                }
+            }
             if (res.ok) {
                 const data = await res.json();
                 this.playlist = Array.isArray(data.tracks) ? data.tracks : [];
@@ -73,7 +84,10 @@ export const radio = new class RadioEngine {
         this._syncMetadataOnly();
 
         this._metaInterval = setInterval(() => {
-            this._syncMetadataOnly();
+            if (!this.isOffline) {
+                this._syncMetadataOnly();
+                this._checkDrift();
+            }
         }, 3000);
 
         if (this.onQualityChange) this.onQualityChange(this.currentQuality);
@@ -322,7 +336,21 @@ export const radio = new class RadioEngine {
         }
     }
 
-    getLivePosition(nowMs = Date.now()) {
+    nowMs() {
+        return Date.now() + (this.clockOffsetMs || 0);
+    }
+
+    _checkDrift() {
+        if (!this.shouldBePlaying || !this.isPlaying || this.isOffline || this._crossfading || !this.audio) return;
+        const pos = this.getLivePosition();
+        if (!pos || !this.currentTrack || pos.track.file !== this.currentTrack.file) return;
+        const drift = Math.abs((this.audio.currentTime || 0) - pos.offset);
+        if (drift > 1.8 && Number.isFinite(this.audio.duration) && pos.offset < this.audio.duration - 2) {
+            try { this.audio.currentTime = pos.offset + 0.15; } catch {}
+        }
+    }
+
+    getLivePosition(nowMs = this.nowMs()) {
         if (!this.playlist.length || !this.totalDuration) return null;
         const cycleSec = (nowMs / 1000) % this.totalDuration;
         let acc = 0;
@@ -390,12 +418,14 @@ export const radio = new class RadioEngine {
         if (this.onBufferingChange) this.onBufferingChange(true);
 
         const targetUrl = this._trackUrl(pos.track.file);
-        const targetOffset = pos.offset;
 
         const seekAndPlay = () => {
+            // Re-compute exact live offset AFTER metadata loads to eliminate network load lag
+            const fresh = this.getLivePosition();
+            const liveOffset = (fresh && fresh.track.file === pos.track.file) ? fresh.offset + 0.15 : pos.offset;
             try {
-                if (Number.isFinite(this.audio.duration) && targetOffset < this.audio.duration - 1) {
-                    this.audio.currentTime = targetOffset;
+                if (Number.isFinite(this.audio.duration) && liveOffset < this.audio.duration - 1) {
+                    this.audio.currentTime = liveOffset;
                 }
             } catch {}
             if (autoPlay && this.shouldBePlaying) {

@@ -77,7 +77,7 @@ export default function LiveExtras({ track, isPlaying, accent = 'blue', stationN
   const history = showHistory ? radio.getRecentHistory(5) : [];
 
   return (
-    <div className="w-full max-w-[330px] mx-auto mt-3 flex flex-col items-center gap-2.5 z-20 relative">
+    <div className="w-full max-w-[calc(100vw-2.5rem)] sm:max-w-[340px] mx-auto mt-3 flex flex-col items-center gap-2.5 z-20 relative box-border">
       {duration > 0 && (
         <div className="w-full px-1">
           <div className="w-full h-1 bg-white/10 rounded-full overflow-hidden">
@@ -126,7 +126,7 @@ export default function LiveExtras({ track, isPlaying, accent = 'blue', stationN
       </div>
 
       {showHistory && (
-        <div className="w-full bg-black/80 border border-white/15 rounded-xl p-3 backdrop-blur-xl text-left shadow-2xl">
+        <div className="w-full bg-black/85 border border-white/15 rounded-xl p-3 backdrop-blur-xl text-left shadow-2xl overflow-hidden box-border">
           <div className="flex items-center justify-between mb-2">
             <span className="text-[10px] font-bold uppercase tracking-widest text-gray-400">Recién sonaron</span>
             <button type="button" onClick={() => setShowHistory(false)} className="text-gray-400 hover:text-white cursor-pointer">
@@ -136,10 +136,10 @@ export default function LiveExtras({ track, isPlaying, accent = 'blue', stationN
           {history.length === 0 ? (
             <p className="text-xs text-gray-500">Cargando historial…</p>
           ) : (
-            <ul className="space-y-1.5">
+            <ul className="space-y-1.5 w-full">
               {history.map((item, i) => (
-                <li key={i} className="flex items-center justify-between gap-2 text-[11px] border-b border-white/5 pb-1 last:border-0 last:pb-0">
-                  <span className="text-gray-200 truncate">{item.title}</span>
+                <li key={i} className="flex items-center justify-between gap-2 text-[11px] border-b border-white/5 pb-1 last:border-0 last:pb-0 w-full min-w-0">
+                  <span className="text-gray-200 truncate min-w-0 flex-1 text-left">{item.title}</span>
                   <span className="text-gray-500 font-mono text-[10px] shrink-0">{fmtTime(item.duration)}</span>
                 </li>
               ))}
