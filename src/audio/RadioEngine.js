@@ -23,6 +23,11 @@ export const radio = new class RadioEngine {
         this.currentTrack = null;
         this.nextTrack = null;
 
+        // Offline mode support
+        this.isOffline = false;
+        this.offlinePlaylist = [];
+        this.offlineIndex = 0;
+
         // UI Hooks
         this.onPlay = null;
         this.onLoadStart = null;
@@ -147,7 +152,8 @@ export const radio = new class RadioEngine {
         });
         audio.addEventListener('ended', () => {
             if (!this.shouldBePlaying) return;
-            this._loadLivePosition(true);
+            if (this.isOffline) this.playNextOffline();
+            else this._loadLivePosition(true);
         });
         audio.addEventListener('error', () => {
             if (!this.shouldBePlaying) return;
@@ -248,7 +254,8 @@ export const radio = new class RadioEngine {
         audio._eventsBound = true;
         audio.addEventListener('ended', () => {
             if (!this.shouldBePlaying) return;
-            this._loadLivePosition(true);
+            if (this.isOffline) this.playNextOffline();
+            else this._loadLivePosition(true);
         });
         audio.addEventListener('timeupdate', () => {
             if (!this.shouldBePlaying || !this.nextTrack) return;
@@ -408,7 +415,11 @@ export const radio = new class RadioEngine {
         this._ensureAudioElement();
         this.resumeContext();
         this.shouldBePlaying = true;
-        this._loadLivePosition(true);
+        if (this.isOffline && this.offlinePlaylist.length) {
+            this.audio.play().catch(() => {});
+        } else {
+            this._loadLivePosition(true);
+        }
         this._startStatsTicker();
     }
 
@@ -491,5 +502,45 @@ export const radio = new class RadioEngine {
             clearInterval(this._statsInterval);
             this._statsInterval = null;
         }
+    }
+
+    // Offline Mode Helpers
+    playOffline(tracks) {
+        this.isOffline = true;
+        this.offlinePlaylist = Array.isArray(tracks) ? tracks : [];
+        this.offlineIndex = 0;
+        this.shouldBePlaying = true;
+        this._playOfflineIndex(0);
+    }
+
+    _playOfflineIndex(idx) {
+        if (!this.offlinePlaylist.length) return;
+        this.offlineIndex = (idx + this.offlinePlaylist.length) % this.offlinePlaylist.length;
+        const item = this.offlinePlaylist[this.offlineIndex];
+        if (this.onTrackChange) {
+            this.onTrackChange({
+                title: item.title,
+                artist: item.artist,
+                duration: item.duration || 0,
+                started_at: Math.floor(Date.now() / 1000)
+            });
+        }
+        this._ensureAudioElement();
+        this.audio.src = item.blobUrl || item.download_url || this._trackUrl(item.file);
+        this.audio.play().catch(() => {});
+    }
+
+    playNextOffline() {
+        this._playOfflineIndex(this.offlineIndex + 1);
+    }
+
+    playPrevOffline() {
+        this._playOfflineIndex(this.offlineIndex - 1);
+    }
+
+    switchToLive() {
+        this.isOffline = false;
+        if (this.shouldBePlaying) this._loadLivePosition(true);
+        else this._syncMetadataOnly();
     }
 }();

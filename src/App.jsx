@@ -91,6 +91,104 @@ function App() {
   const [isReady, setIsReady] = useState(false); // Radio ready state
   const [showInfo, setShowInfo] = useState(false); // Info Modal State
 
+  // Offline 1-hour Mode State
+  const [isOfflineMode, setIsOfflineMode] = useState(false);
+  const [hasOfflineData, setHasOfflineData] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [offlineProgress, setOfflineProgress] = useState(0);
+
+  useEffect(() => {
+    if (!('caches' in window)) return;
+    caches.open('sergradio-v1').then(async (cache) => {
+      const keys = await cache.keys();
+      if (keys.length >= 1) setHasOfflineData(true);
+    }).catch(() => {});
+  }, []);
+
+  const downloadOfflineTracks = async () => {
+    if (isDownloading) return;
+    setIsDownloading(true);
+    setOfflineProgress(0);
+    try {
+      const res = await fetch(`${import.meta.env.BASE_URL}playlist.json?v=3`);
+      if (!res.ok) throw new Error('Failed to fetch playlist');
+      const data = await res.json();
+      const allTracks = data.tracks || [];
+      const queue = [];
+      let accSec = 0;
+      for (const t of allTracks) {
+        const encoded = String(t.file).split('/').map(encodeURIComponent).join('/');
+        queue.push({ ...t, download_url: `${import.meta.env.BASE_URL}${encoded}` });
+        accSec += Number(t.duration || 600);
+        if (accSec >= 3600) break;
+      }
+      const cache = await caches.open('sergradio-v1');
+      let completed = 0;
+      const metadata = [];
+      for (let i = 0; i < queue.length; i++) {
+        const item = queue[i];
+        try {
+          const trackRes = await fetch(item.download_url, { cache: 'reload' });
+          if (!trackRes.ok) throw new Error(`HTTP ${trackRes.status}`);
+          const blob = await trackRes.blob();
+          if (blob.size < 100000) throw new Error('File too small');
+          await cache.put(item.download_url, new Response(blob, {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mp4' }
+          }));
+          metadata.push(item);
+          completed++;
+          setOfflineProgress(Math.round((completed / queue.length) * 100));
+        } catch (e) {
+          console.error('Offline download failed:', item.title, e);
+          if (e.name === 'QuotaExceededError') {
+            alert('Almacenamiento lleno. No se pudieron guardar más sets.');
+            break;
+          }
+        }
+      }
+      localStorage.setItem('sergradio-offline-meta', JSON.stringify(metadata));
+      if (completed > 0) {
+        setHasOfflineData(true);
+        alert('¡Descarga lista! Ya puedes escuchar SERGRadio offline (~1 hr+).');
+      }
+    } catch (e) {
+      alert('Error al descargar offline: ' + e.message);
+    } finally {
+      setIsDownloading(false);
+      setOfflineProgress(0);
+    }
+  };
+
+  const toggleOfflineMode = async () => {
+    if (!isOfflineMode) {
+      const metaStr = localStorage.getItem('sergradio-offline-meta');
+      if (!metaStr) return;
+      const metadata = JSON.parse(metaStr);
+      const cache = await caches.open('sergradio-v1');
+      const playlist = [];
+      for (const item of metadata) {
+        const response = await cache.match(item.download_url);
+        if (response) {
+          const blob = await response.blob();
+          if (blob.size > 100000) {
+            playlist.push({ ...item, blobUrl: URL.createObjectURL(blob) });
+          }
+        }
+      }
+      if (playlist.length > 0) {
+        radio.playOffline(playlist);
+        setIsOfflineMode(true);
+        setIsLive(false);
+        setIsPlaying(true);
+      }
+    } else {
+      radio.switchToLive();
+      setIsOfflineMode(false);
+      setIsLive(true);
+    }
+  };
+
   // Server Sleep & 15s Countdown State (v3.2.7)
   const [isServerSleeping, setIsServerSleeping] = useState(false);
   const [sleepCountdown, setSleepCountdown] = useState(15);
@@ -659,17 +757,10 @@ function App() {
               </div>
               <div className="flex justify-between items-center">
                 <div className="flex flex-col">
-                  <span className="text-[10px] text-blue-400 font-bold">HQ</span>
-                  <span className="text-[8px] text-gray-500 tracking-tight">Higher quality</span>
+                  <span className="text-[10px] text-blue-400 font-bold">HQ AAC</span>
+                  <span className="text-[8px] text-gray-500 tracking-tight">128kbps AAC · 24/7 Live</span>
                 </div>
-                <span className="text-[10px] text-gray-300 font-mono">140 MB/h</span>
-              </div>
-              <div className="flex justify-between items-center mt-1">
-                <div className="flex flex-col">
-                  <span className="text-[10px] text-emerald-400 font-bold">ECO</span>
-                  <span className="text-[8px] text-gray-500 tracking-tight">Lower quality</span>
-                </div>
-                <span className="text-[10px] text-gray-300 font-mono">84 MB/h</span>
+                <span className="text-[10px] text-gray-300 font-mono">~60 MB/h</span>
               </div>
             </div>
           </div>
@@ -678,6 +769,32 @@ function App() {
 
       {/* Footer (Centered + Merged Legal) */}
       <div className="w-full max-w-[450px] flex flex-col items-center gap-4 mt-8 pb-6 z-20 pointer-events-auto">
+
+        {/* Offline 1-hour Controls */}
+        <div className="flex items-center gap-2">
+          {isDownloading ? (
+            <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-gray-900/80 border border-gray-700 text-xs font-mono text-blue-400">
+              <span>Downloading {offlineProgress}%</span>
+            </div>
+          ) : (
+            <>
+              <button
+                onClick={downloadOfflineTracks}
+                className="px-4 py-2 rounded-full bg-black/40 border border-gray-700 hover:bg-gray-800 text-gray-400 hover:text-white transition-all text-[10px] tracking-wide font-bold backdrop-blur-md cursor-pointer"
+              >
+                {hasOfflineData ? 'Update Offline' : 'Download 1-hour offline'}
+              </button>
+              {hasOfflineData && (
+                <button
+                  onClick={toggleOfflineMode}
+                  className={`px-4 py-2 rounded-full border transition-all text-[10px] uppercase tracking-wider font-bold backdrop-blur-md cursor-pointer ${isOfflineMode ? 'bg-blue-600 border-blue-500 text-white' : 'bg-black/40 border-gray-700 text-gray-400 hover:text-white'}`}
+                >
+                  {isOfflineMode ? 'Go Live' : 'Go Offline'}
+                </button>
+              )}
+            </>
+          )}
+        </div>
 
 
 
