@@ -1,10 +1,14 @@
 // Serverless Mathematical UTC Sync RadioEngine for SERGRadio (Zero Hugging Face, 24/7 Always-On)
-// Hardened against iOS/Android background stops:
-//  - Skips WebAudio createMediaElementSource on mobile so OS media pipeline never suspends on lock screen
-//  - Reuses a single <audio> element across tracks + prefetches next segment 15s before end
-//  - Recovers automatically on stalled, unexpected pause, and visibilitychange
+// Hardened for iOS Safari / Android lock-screen background playback & zero audio overlap:
+//  - Strictly ONE single <audio> element on mobile (iOS blocks 2nd <audio>.play() in background & ignores .volume)
+//  - Prefetches next segment into browser HTTP cache on mobile without creating a 2nd <audio> element
+//  - Synchronously calls .play() on the same <audio> element inside `ended` so iOS AVAudioSession never drops
+//  - Guards against duration-rounding loops on `ended` and cancels any crossfade/prefetch audio on pause/reload
 
-const IS_MOBILE = typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+const IS_MOBILE =
+    typeof navigator !== 'undefined' &&
+    (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
 export const radio = new class RadioEngine {
     constructor() {
@@ -50,6 +54,8 @@ export const radio = new class RadioEngine {
         this._stallTimer = null;
         this._crossfading = false;
         this._crossfadeTimer = null;
+        this._loadToken = 0;
+        this._lastEndedAt = 0;
         this.clockOffsetMs = 0;
         this.sessionTotalBytes = 0;
     }
@@ -98,20 +104,36 @@ export const radio = new class RadioEngine {
             document.addEventListener('visibilitychange', () => {
                 if (document.visibilityState === 'visible' && this.shouldBePlaying && this.audio) {
                     if (this.audio.paused || this.audio.ended) {
-                        this._loadLivePosition(true);
+                        if (this.isOffline) this.audio.play().catch(() => {});
+                        else this._loadLivePosition(true);
                     }
                 }
             });
         }
         if (typeof window !== 'undefined') {
             window.addEventListener('online', () => {
-                if (this.shouldBePlaying) this._loadLivePosition(true);
+                if (this.shouldBePlaying && !this.isOffline && this.audio && this.audio.paused) {
+                    this._loadLivePosition(true);
+                }
             });
         }
         if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
             try {
                 navigator.mediaSession.setActionHandler('play', () => this.play());
                 navigator.mediaSession.setActionHandler('pause', () => this.pause());
+                navigator.mediaSession.setActionHandler('stop', () => this.pause());
+            } catch {}
+        }
+    }
+
+    _cancelCrossfade() {
+        clearInterval(this._crossfadeTimer);
+        this._crossfadeTimer = null;
+        this._crossfading = false;
+        if (this.prefetchAudio && this.prefetchAudio !== this.audio) {
+            try {
+                this.prefetchAudio.pause();
+                this.prefetchAudio.currentTime = 0;
             } catch {}
         }
     }
@@ -122,57 +144,78 @@ export const radio = new class RadioEngine {
         audio.crossOrigin = 'anonymous';
         audio.preload = 'auto';
         audio.setAttribute('playsinline', '');
+        audio.setAttribute('webkit-playsinline', '');
         audio.volume = this.volume;
 
         audio.addEventListener('waiting', () => {
+            if (audio !== this.audio) return;
             if (this.shouldBePlaying && this.onBufferingChange) this.onBufferingChange(true);
         });
         audio.addEventListener('stalled', () => {
-            if (!this.shouldBePlaying) return;
+            if (audio !== this.audio || !this.shouldBePlaying) return;
             clearTimeout(this._stallTimer);
             this._stallTimer = setTimeout(() => {
-                if (this.shouldBePlaying && (this.audio.readyState < 3 || this.audio.paused)) {
-                    this._loadLivePosition(true);
+                if (audio === this.audio && this.shouldBePlaying && (this.audio.readyState < 3 || this.audio.paused)) {
+                    if (this.isOffline) this.audio.play().catch(() => {});
+                    else this._loadLivePosition(true);
                 }
-            }, 4000);
+            }, 4500);
         });
         audio.addEventListener('playing', () => {
+            if (audio !== this.audio) return;
             clearTimeout(this._stallTimer);
             this.isPlaying = true;
+            if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+                try { navigator.mediaSession.playbackState = 'playing'; } catch {}
+            }
             if (this.onBufferingChange) this.onBufferingChange(false);
             if (this.onPlay) this.onPlay();
         });
         audio.addEventListener('timeupdate', () => {
-            if (!this.shouldBePlaying || !this.nextTrack) return;
+            if (audio !== this.audio || !this.shouldBePlaying || this.isOffline || !this.nextTrack) return;
             if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
             const remaining = audio.duration - audio.currentTime;
             if (remaining <= 15) {
                 this._prefetchNext(this.nextTrack.file);
             }
-            if (remaining <= 2.6 && remaining > 0.2 && !this._crossfading) {
+            // Crossfade ONLY on desktop — on iOS/Android, a 2nd <audio> element cannot play in lock-screen
+            // background and iOS ignores audio.volume, causing overlapping streams or silence.
+            if (!IS_MOBILE && remaining <= 2.6 && remaining > 0.2 && !this._crossfading) {
                 this._triggerCrossfade();
             }
         });
         audio.addEventListener('pause', () => {
+            if (audio !== this.audio) return;
             if (!this.shouldBePlaying) {
                 this.isPlaying = false;
-            } else if (!audio.ended && !audio.error) {
+                if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+                    try { navigator.mediaSession.playbackState = 'paused'; } catch {}
+                }
+                return;
+            }
+            if (!this._crossfading && !audio.ended && !audio.error && typeof document !== 'undefined' && document.visibilityState === 'visible') {
                 setTimeout(() => {
-                    if (this.shouldBePlaying && audio.paused && !audio.ended) {
+                    if (audio === this.audio && this.shouldBePlaying && !this._crossfading && audio.paused && !audio.ended) {
                         audio.play().catch(() => {});
                     }
-                }, 400);
+                }, 450);
             }
         });
         audio.addEventListener('ended', () => {
-            if (!this.shouldBePlaying) return;
+            if (audio !== this.audio || !this.shouldBePlaying) return;
+            const now = Date.now();
+            if (now - this._lastEndedAt < 800) return;
+            this._lastEndedAt = now;
             if (this.isOffline) this.playNextOffline();
-            else this._loadLivePosition(true);
+            else this._advanceAfterTrackEnd();
         });
         audio.addEventListener('error', () => {
-            if (!this.shouldBePlaying) return;
+            if (audio !== this.audio || !this.shouldBePlaying) return;
             setTimeout(() => {
-                if (this.shouldBePlaying) this._loadLivePosition(true);
+                if (audio === this.audio && this.shouldBePlaying) {
+                    if (this.isOffline) this.playNextOffline();
+                    else this._loadLivePosition(true);
+                }
             }, 1500);
         });
 
@@ -182,18 +225,23 @@ export const radio = new class RadioEngine {
     _prefetchNext(file) {
         if (!file || this.prefetchedFile === file) return;
         this.prefetchedFile = file;
+        const url = this._trackUrl(file);
+        if (IS_MOBILE) {
+            fetch(url, { mode: 'cors', credentials: 'omit' }).catch(() => {});
+            return;
+        }
         if (!this.prefetchAudio) {
             this.prefetchAudio = new Audio();
             this.prefetchAudio.crossOrigin = 'anonymous';
             this.prefetchAudio.preload = 'auto';
             this.prefetchAudio.setAttribute('playsinline', '');
         }
-        this.prefetchAudio.src = this._trackUrl(file);
+        this.prefetchAudio.src = url;
         this.prefetchAudio.load();
     }
 
     _triggerCrossfade() {
-        if (this._crossfading || !this.nextTrack || !this.audio) return;
+        if (IS_MOBILE || this._crossfading || !this.nextTrack || !this.audio) return;
         const incoming = this.prefetchAudio;
         if (!incoming || !incoming.src || incoming.readyState < 2) return;
 
@@ -208,10 +256,10 @@ export const radio = new class RadioEngine {
             incoming.volume = 0.01;
             const playPromise = incoming.play();
             if (playPromise && typeof playPromise.catch === 'function') {
-                playPromise.catch(() => { this._crossfading = false; });
+                playPromise.catch(() => { this._cancelCrossfade(); });
             }
         } catch {
-            this._crossfading = false;
+            this._cancelCrossfade();
             return;
         }
 
@@ -220,6 +268,10 @@ export const radio = new class RadioEngine {
         let step = 0;
         clearInterval(this._crossfadeTimer);
         this._crossfadeTimer = setInterval(() => {
+            if (!this.shouldBePlaying) {
+                this._cancelCrossfade();
+                return;
+            }
             step++;
             const ratio = Math.min(1, step / steps);
             try {
@@ -228,28 +280,29 @@ export const radio = new class RadioEngine {
             } catch {}
             if (step >= steps) {
                 clearInterval(this._crossfadeTimer);
+                this._crossfadeTimer = null;
                 try { outgoing.pause(); outgoing.volume = targetVol; } catch {}
-                if (!IS_MOBILE && this.sourceNode) {
-                    const posSec = incoming.currentTime || 0;
-                    outgoing.src = incoming.src;
-                    outgoing.onloadedmetadata = () => {
-                        outgoing.onloadedmetadata = null;
-                        try { outgoing.currentTime = posSec; } catch {}
-                        outgoing.play().catch(() => {});
-                        incoming.pause();
-                    };
-                    outgoing.load();
-                } else {
-                    const oldAudio = this.audio;
-                    this.audio = incoming;
-                    this.prefetchAudio = oldAudio;
-                    this.prefetchedFile = null;
-                    this._attachEvents(this.audio);
-                }
+
+                const posSec = incoming.currentTime || 0;
+                const token = ++this._loadToken;
+                outgoing.onloadedmetadata = () => {
+                    outgoing.onloadedmetadata = null;
+                    if (token !== this._loadToken || !this.shouldBePlaying) {
+                        try { incoming.pause(); } catch {}
+                        return;
+                    }
+                    try { outgoing.currentTime = posSec; } catch {}
+                    outgoing.play().catch(() => {});
+                    try { incoming.pause(); incoming.currentTime = 0; } catch {}
+                };
+                outgoing.src = incoming.src;
+                outgoing.load();
+
+                this.prefetchedFile = null;
                 this.currentTrackIndex = nextIdx;
                 this.currentTrack = nextTrackObj;
                 this.nextTrack = this.playlist[(nextIdx + 1) % this.playlist.length];
-                const startedAt = Math.floor(Date.now() / 1000 - (this.audio.currentTime || 0));
+                const startedAt = Math.floor(Date.now() / 1000 - posSec);
                 if (this.onTrackChange) {
                     this.onTrackChange({
                         title: nextTrackObj.title,
@@ -263,21 +316,21 @@ export const radio = new class RadioEngine {
         }, stepMs);
     }
 
-    _attachEvents(audio) {
-        if (!audio || audio._eventsBound) return;
-        audio._eventsBound = true;
-        audio.addEventListener('ended', () => {
-            if (!this.shouldBePlaying) return;
-            if (this.isOffline) this.playNextOffline();
-            else this._loadLivePosition(true);
-        });
-        audio.addEventListener('timeupdate', () => {
-            if (!this.shouldBePlaying || !this.nextTrack) return;
-            if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
-            const remaining = audio.duration - audio.currentTime;
-            if (remaining <= 15) this._prefetchNext(this.nextTrack.file);
-            if (remaining <= 2.6 && remaining > 0.2 && !this._crossfading) this._triggerCrossfade();
-        });
+    _advanceAfterTrackEnd() {
+        if (!this.playlist.length || !this.audio) return;
+        const pos = this.getLivePosition();
+        let nextIdx = pos ? pos.index : 0;
+        let liveOffset = pos ? pos.offset : 0;
+
+        if (
+            this.currentTrackIndex >= 0 &&
+            nextIdx === this.currentTrackIndex &&
+            liveOffset > Math.max(5, (Number(this.currentTrack?.duration) || 30) - 10)
+        ) {
+            nextIdx = (this.currentTrackIndex + 1) % this.playlist.length;
+            liveOffset = 0;
+        }
+        this._playTrackAt(nextIdx, liveOffset, true);
     }
 
     getRecentHistory(count = 5) {
@@ -295,7 +348,7 @@ export const radio = new class RadioEngine {
     }
 
     fadeOutAndPause(durationMs = 2000) {
-        if (!this.audio || !this.isPlaying) { this.pause(); return; }
+        if (!this.audio || !this.isPlaying || IS_MOBILE) { this.pause(); return; }
         const startVol = this.volume;
         const steps = 16;
         let step = 0;
@@ -342,10 +395,11 @@ export const radio = new class RadioEngine {
 
     _checkDrift() {
         if (!this.shouldBePlaying || !this.isPlaying || this.isOffline || this._crossfading || !this.audio) return;
+        if (IS_MOBILE && typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
         const pos = this.getLivePosition();
         if (!pos || !this.currentTrack || pos.track.file !== this.currentTrack.file) return;
         const drift = Math.abs((this.audio.currentTime || 0) - pos.offset);
-        if (drift > 1.8 && Number.isFinite(this.audio.duration) && pos.offset < this.audio.duration - 2) {
+        if (drift > 2.5 && Number.isFinite(this.audio.duration) && pos.offset < this.audio.duration - 2) {
             try { this.audio.currentTime = pos.offset + 0.15; } catch {}
         }
     }
@@ -378,6 +432,7 @@ export const radio = new class RadioEngine {
     _syncMetadataOnly() {
         const pos = this.getLivePosition();
         if (!pos) return;
+        if (this.isPlaying && this.currentTrack) return;
         const changed = !this.currentTrack || this.currentTrack.file !== pos.track.file;
         this.currentTrack = pos.track;
         this.nextTrack = pos.nextTrack;
@@ -397,53 +452,71 @@ export const radio = new class RadioEngine {
         return `${this.basePath}${encoded}`;
     }
 
-    _loadLivePosition(autoPlay = true) {
-        const pos = this.getLivePosition();
-        if (!pos || !this.audio) return;
+    _playTrackAt(index, initialOffset = 0, autoPlay = true) {
+        if (!this.playlist.length || !this.audio) return;
+        this._cancelCrossfade();
 
-        this.currentTrackIndex = pos.index;
-        this.currentTrack = pos.track;
-        this.nextTrack = pos.nextTrack;
+        const track = this.playlist[index];
+        const nextTrack = this.playlist[(index + 1) % this.playlist.length];
+        this.currentTrackIndex = index;
+        this.currentTrack = track;
+        this.nextTrack = nextTrack;
+        this.prefetchedFile = null;
 
-        const startedAt = Math.floor(Date.now() / 1000 - pos.offset);
+        const startedAt = Math.floor(Date.now() / 1000 - initialOffset);
         if (this.onTrackChange) {
             this.onTrackChange({
-                title: pos.track.title,
-                artist: pos.track.artist,
-                duration: pos.track.duration,
+                title: track.title,
+                artist: track.artist,
+                duration: track.duration,
                 started_at: startedAt
             });
         }
         if (this.onLoadStart) this.onLoadStart();
         if (this.onBufferingChange) this.onBufferingChange(true);
 
-        const targetUrl = this._trackUrl(pos.track.file);
+        const targetUrl = this._trackUrl(track.file);
+        const token = ++this._loadToken;
 
-        const seekAndPlay = () => {
-            // Re-compute exact live offset AFTER metadata loads to eliminate network load lag
-            const fresh = this.getLivePosition();
-            const liveOffset = (fresh && fresh.track.file === pos.track.file) ? fresh.offset + 0.15 : pos.offset;
+        this.audio.onloadedmetadata = () => {
+            this.audio.onloadedmetadata = null;
+            if (token !== this._loadToken) return;
+            let seekTarget = initialOffset;
+            if (initialOffset > 1.0) {
+                const fresh = this.getLivePosition();
+                if (fresh && fresh.track.file === track.file) {
+                    seekTarget = fresh.offset + 0.15;
+                }
+            }
             try {
-                if (Number.isFinite(this.audio.duration) && liveOffset < this.audio.duration - 1) {
-                    this.audio.currentTime = liveOffset;
+                if (seekTarget > 1.0 && Number.isFinite(this.audio.duration) && seekTarget < this.audio.duration - 1) {
+                    this.audio.currentTime = seekTarget;
                 }
             } catch {}
-            if (autoPlay && this.shouldBePlaying) {
+            if (autoPlay && this.shouldBePlaying && this.audio.paused) {
                 this.audio.play().catch(() => {});
             }
         };
 
-        this.audio.onloadedmetadata = () => {
-            this.audio.onloadedmetadata = null;
-            seekAndPlay();
-        };
         this.audio.src = targetUrl;
         this.audio.load();
+        if (autoPlay && this.shouldBePlaying) {
+            this.audio.play().catch(() => {});
+        }
+    }
+
+    _loadLivePosition(autoPlay = true) {
+        const pos = this.getLivePosition();
+        if (!pos || !this.audio) return;
+        this._playTrackAt(pos.index, pos.offset, autoPlay);
     }
 
     play() {
         this._ensureAudioElement();
         this.resumeContext();
+        if (this.shouldBePlaying && this.audio && !this.audio.paused && !this.audio.ended) {
+            return;
+        }
         this.shouldBePlaying = true;
         if (this.isOffline && this.offlinePlaylist.length) {
             this.audio.play().catch(() => {});
@@ -456,15 +529,27 @@ export const radio = new class RadioEngine {
     pause() {
         this.shouldBePlaying = false;
         this.isPlaying = false;
+        this._loadToken++;
         clearTimeout(this._stallTimer);
-        if (this.audio) this.audio.pause();
+        this._cancelCrossfade();
+        if (this.audio) {
+            this.audio.onloadedmetadata = null;
+            this.audio.pause();
+        }
+        if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+            try { navigator.mediaSession.playbackState = 'paused'; } catch {}
+        }
         if (this.onBufferingChange) this.onBufferingChange(false);
         this._stopStatsTicker();
     }
 
     reconnect() {
         this.shouldBePlaying = true;
-        this._loadLivePosition(true);
+        if (this.isOffline) {
+            if (this.audio) this.audio.play().catch(() => {});
+        } else {
+            this._loadLivePosition(true);
+        }
     }
 
     setVolume(val) {
@@ -545,6 +630,7 @@ export const radio = new class RadioEngine {
 
     _playOfflineIndex(idx) {
         if (!this.offlinePlaylist.length) return;
+        this._cancelCrossfade();
         this.offlineIndex = (idx + this.offlinePlaylist.length) % this.offlinePlaylist.length;
         const item = this.offlinePlaylist[this.offlineIndex];
         if (this.onTrackChange) {
@@ -556,7 +642,9 @@ export const radio = new class RadioEngine {
             });
         }
         this._ensureAudioElement();
+        this.audio.onloadedmetadata = null;
         this.audio.src = item.blobUrl || item.download_url || this._trackUrl(item.file);
+        this.audio.load();
         this.audio.play().catch(() => {});
     }
 
