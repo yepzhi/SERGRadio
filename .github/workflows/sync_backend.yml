@@ -1,10 +1,6 @@
 name: Sync Backend to Hugging Face
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'hf-sync-backend/**'
   workflow_dispatch:
 
 jobs:

@@ -9,18 +9,37 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['logo.svg', 'tracks/*.mp3'],
+      includeAssets: ['logo.svg'],
+      workbox: {
+        clientsClaim: true,
+        skipWaiting: true,
+        runtimeCaching: [
+          {
+            urlPattern: /\/tracks_web\/.*\.m4a(\?.*)?$/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'sergradio-track-buffer',
+              cacheableResponse: { statuses: [200] },
+              rangeRequests: true,
+              expiration: {
+                maxEntries: 2,
+                maxAgeSeconds: 60 * 60 * 24
+              }
+            }
+          }
+        ]
+      },
       manifest: {
-        name: 'hopRadio',
-        short_name: 'hopRadio',
-        description: "We don't play what you want, we play what you need.",
-        theme_color: '#000000',
-        background_color: '#000000',
+        name: 'SERGRadio',
+        short_name: 'SERGRadio',
+        description: 'World Class DJ Mixes by @SERG. Electronic, House, and exclusive sets streaming 24/7.',
+        theme_color: '#2563eb',
+        background_color: '#080c10',
         display: 'standalone',
         start_url: '.',
         icons: [
           {
-            src: 'logo.svg', // Ensure this exists or use a placeholder path if needed, but user has logo.svg in public
+            src: 'logo.svg',
             sizes: '512x512',
             type: 'image/svg+xml',
             purpose: 'any maskable'
